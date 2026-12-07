@@ -1,0 +1,16 @@
+# Board-local state must never enter the source tree.
+*.conf
+*.conf.*
+*.tmp
+*.pid
+*.sha256
+ctrl/
+api66/
+cli
+supp
+supp-he
+supp-stock
+enabled
+indoor-cn
+halt-agice
+prefer-vht

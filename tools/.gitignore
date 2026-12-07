@@ -1,0 +1,4 @@
+ethernet/build/
+*.class
+*.jar
+*.log

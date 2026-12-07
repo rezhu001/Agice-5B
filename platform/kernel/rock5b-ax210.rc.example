@@ -1,0 +1,7 @@
+# Optional base module loading for the reference vendor image.
+# Integrate only if the image does not already load these modules.
+# The firmware path affects all devices. Check the board's other firmware first.
+on post-fs-data
+    write /sys/module/firmware_class/parameters/path /vendor/etc/firmware
+    insmod /vendor/etc/rock5b-ax210/iwlwifi.ko
+    insmod /vendor/etc/rock5b-ax210/iwlmvm.ko

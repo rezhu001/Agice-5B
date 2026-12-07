@@ -1,0 +1,11 @@
+# Indoor lab opt-in is stored separately under root-only /data.
+on property:sys.boot_completed=1
+    start agice-go
+
+service agice-go /system/bin/sh /data/local/rock5b-direct/go-lab/auto.sh
+    class late_start
+    user root
+    group root inet net_admin wifi
+    seclabel u:r:vendor_init:s0
+    disabled
+    oneshot

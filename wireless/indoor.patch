@@ -1,0 +1,341 @@
+--- a/wpa_supplicant/Makefile
++++ b/wpa_supplicant/Makefile
+@@ -101,7 +101,7 @@
+ CONFIG_NO_RANDOM_POOL=
+ endif
+ 
+-OBJS = config.o
++OBJS = config.o rock5b_go.o
+ OBJS += notify.o
+ OBJS += bss.o
+ OBJS += eap_register.o
+--- a/wpa_supplicant/main.c
++++ b/wpa_supplicant/main.c
+@@ -7,6 +7,17 @@
+  */
+ 
+ #include "includes.h"
++#include "drivers/rock5b.h"
++#include "common.h"
++#include "eloop.h"
++
++static void r5_watch(void *a, void *b) {
++    if (!r5_ok() || eloop_register_timeout(2,0,r5_watch,NULL,NULL)) {
++        fprintf(stderr,"R5 session ended\n");
++        eloop_terminate();
++    }
++}
++
+ #ifdef __linux__
+ #include <fcntl.h>
+ #endif /* __linux__ */
+@@ -340,12 +351,14 @@
+ 	}
+ 
+ 	exitcode = 0;
++	if (params.daemonize || r5_init()) { fprintf(stderr,"R5 indoor probe failed\n"); return 1; }
+ 	global = wpa_supplicant_init(&params);
+ 	if (global == NULL) {
+ 		wpa_printf(MSG_ERROR, "Failed to initialize wpa_supplicant");
+ 		exitcode = -1;
+ 		goto out;
+ 	} else {
++		if (eloop_register_timeout(2,0,r5_watch,NULL,NULL)) return 1;
+ 		wpa_printf(MSG_INFO, "Successfully initialized "
+ 			   "wpa_supplicant");
+ 	}
+--- a/wpa_supplicant/p2p_supplicant.c
++++ b/wpa_supplicant/p2p_supplicant.c
+@@ -7,6 +7,7 @@
+  * See README for more details.
+  */
+ 
++#include "drivers/rock5b.h"
+ #include "includes.h"
+ 
+ #include "common.h"
+@@ -3712,7 +3713,7 @@
+ 				*flags = mode->channels[i].flag;
+ 			if (mode->channels[i].flag & HOSTAPD_CHAN_DISABLED)
+ 				return NOT_ALLOWED;
+-			if (mode->channels[i].flag & HOSTAPD_CHAN_NO_IR)
++			if ((mode->channels[i].flag & HOSTAPD_CHAN_NO_IR) && !R5_CHANNEL(mode->channels[i]))
+ 				return NO_IR;
+ 			if (mode->channels[i].flag & HOSTAPD_CHAN_RADAR)
+ 				return RADAR;
+--- a/src/ap/hw_features.c
++++ b/src/ap/hw_features.c
+@@ -8,6 +8,7 @@
+  * See README for more details.
+  */
+ 
++#include "drivers/rock5b.h"
+ #include "utils/includes.h"
+ 
+ #include "utils/common.h"
+@@ -143,8 +144,15 @@
+ 				     HOSTAPD_CHAN_RADAR) &&
+ 				    !(iface->drv_flags &
+ 				      WPA_DRIVER_FLAGS_DFS_OFFLOAD)) ||
+-				   (feature->channels[j].flag &
+-				    HOSTAPD_CHAN_NO_IR)) {
++				   ((feature->channels[j].flag & HOSTAPD_CHAN_NO_IR) &&
++                    !(R5_CHANNEL(feature->channels[j]) &&
++                      (hapd->conf->p2p & P2P_GROUP_OWNER) &&
++                      hapd->iconf->channel == (r5_freq-5000)/5 &&
++                      (r5_width!=80 || (
++                      hostapd_get_oper_chwidth(hapd->iconf) == CONF_OPER_CHWIDTH_80MHZ &&
++                      hostapd_get_oper_centr_freq_seg0_idx(hapd->iconf) == 42)) &&
++                      !hostapd_get_oper_centr_freq_seg1_idx(hapd->iconf) &&
++                      r5_admit(hapd->conf->iface)))) {
+ 				feature->channels[j].flag |=
+ 					HOSTAPD_CHAN_DISABLED;
+ 			}
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -10,6 +10,7 @@
+  * See README for more details.
+  */
+ 
++#include "drivers/rock5b.h"
+ #include "includes.h"
+ #include <sys/types.h>
+ #include <sys/utsname.h>
+@@ -5076,6 +5077,14 @@
+ 	}
+ 
+ 	beacon_set = params->reenable ? 0 : link->beacon_set;
++    if (!r5_admit(bss->ifname) ||
++        (!beacon_set && !params->freq) ||
++        (params->freq && (params->freq->freq!=r5_freq || params->freq->bandwidth!=r5_width ||
++          params->freq->center_freq1!=r5_center || params->freq->center_freq2))) {
++        fprintf(stderr,"R5 refused beacon: %d/%d/%d\n",params->freq?params->freq->freq:0,
++           params->freq?params->freq->bandwidth:0,params->freq?params->freq->center_freq1:0);
++        return -EPERM;
++    }
+ 
+ 	wpa_printf(MSG_DEBUG, "nl80211: Set beacon (beacon_set=%d)",
+ 		   beacon_set);
+--- /dev/null
++++ b/src/drivers/rock5b.h
+@@ -0,0 +1,9 @@
++extern int r5_width, r5_freq, r5_center;
++
++int r5_init(void);
++int r5_ok(void);
++int r5_admit(const char *);
++#define R5_CHANNEL(c) \
++    (((c).freq==5180 || (c).freq==5200 || (c).freq==5220 || (c).freq==5240) && \
++     ((c).flag & HOSTAPD_CHAN_INDOOR_ONLY) && ((c).flag & HOSTAPD_CHAN_GO_CONCURRENT) && \
++     !((c).flag & (HOSTAPD_CHAN_DISABLED | HOSTAPD_CHAN_RADAR)))
+--- /dev/null
++++ b/wpa_supplicant/rock5b_go.c
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: MIT
++// Indoor CN lab session. Kernel admission is mandatory for both probe and real GO.
++#include <errno.h>
++#include <limits.h>
++#include <linux/genetlink.h>
++#include <linux/nl80211.h>
++#include <net/if.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++static int fd;
++static uint16_t family;
++static uint32_t seq, idx, phy;
++static uint64_t wdev;
++static union { struct nlmsghdr h; unsigned char bytes[65536]; } packet;
++
++static void begin(uint16_t type, uint8_t cmd, int ack)
++{
++    memset(&packet, 0, sizeof(packet));
++    packet.h.nlmsg_type = type;
++    packet.h.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
++    packet.h.nlmsg_flags = NLM_F_REQUEST | (ack ? NLM_F_ACK : 0);
++    packet.h.nlmsg_seq = ++seq;
++    struct genlmsghdr *g = NLMSG_DATA(&packet.h);
++    g->cmd = cmd;
++    g->version = 1;
++}
++
++// Only fixed-size attributes (at most 8 bytes) are sent by this program.
++static void put(uint16_t type, const void *value, size_t size)
++{
++    struct nlattr *a = (void *)(packet.bytes + packet.h.nlmsg_len);
++    a->nla_type = type;
++    a->nla_len = NLA_HDRLEN + size;
++    if (size) memcpy((char *)a + NLA_HDRLEN, value, size);
++    packet.h.nlmsg_len += NLA_ALIGN(a->nla_len);
++}
++static void u32(uint16_t type, uint32_t v) { put(type, &v, sizeof(v)); }
++
++// One unicast request at a time. Reject unrelated, short or truncated replies.
++static int exchange(void)
++{
++    const uint16_t type = packet.h.nlmsg_type;
++    const int ack = packet.h.nlmsg_flags & NLM_F_ACK;
++    struct sockaddr_nl peer = { .nl_family = AF_NETLINK };
++    if (sendto(fd, packet.bytes, packet.h.nlmsg_len, 0,
++               (struct sockaddr *)&peer, sizeof(peer)) < 0) return -errno;
++    socklen_t len = sizeof(peer);
++    ssize_t n = recvfrom(fd, packet.bytes, sizeof(packet.bytes), MSG_TRUNC,
++                         (struct sockaddr *)&peer, &len);
++    if (n < 0) return -errno;
++    if ((size_t)n > sizeof(packet.bytes) || len < sizeof(peer) || peer.nl_pid ||
++        !NLMSG_OK(&packet.h, n) || packet.h.nlmsg_seq != seq) return -EPROTO;
++    if (packet.h.nlmsg_type == NLMSG_ERROR) {
++        if (packet.h.nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) return -EPROTO;
++        int e = ((struct nlmsgerr *)NLMSG_DATA(&packet.h))->error;
++        return e ? e : (ack ? 0 : -EPROTO);
++    }
++    return (!ack && packet.h.nlmsg_type == type &&
++            packet.h.nlmsg_len >= NLMSG_LENGTH(GENL_HDRLEN)) ? 0 : -EPROTO;
++}
++
++// Copy a value prefix, allowing the optional NUL in two-letter country codes.
++static int get(uint16_t type, void *out, size_t size)
++{
++    size_t off = NLMSG_LENGTH(GENL_HDRLEN);
++    while (off + NLA_HDRLEN <= packet.h.nlmsg_len) {
++        const struct nlattr *a = (const void *)(packet.bytes + off);
++        if (a->nla_len < NLA_HDRLEN || off + a->nla_len > packet.h.nlmsg_len)
++            return -EPROTO;
++        if ((a->nla_type & NLA_TYPE_MASK) == type) {
++            if (a->nla_len < NLA_HDRLEN + size) return -EPROTO;
++            if (size) memcpy(out, packet.bytes + off + NLA_HDRLEN, size);
++            return 0;
++        }
++        off += NLA_ALIGN(a->nla_len);
++    }
++    return -ENOENT;
++}
++
++int r5_width, r5_freq, r5_center;
++static int check_go(int first, int idle)
++{
++    uint32_t type, id, radio, freq;
++    uint64_t device;
++    begin(family, NL80211_CMD_GET_INTERFACE, 0);
++    u32(NL80211_ATTR_IFINDEX, idx);
++    int r = exchange();
++    if (r) return r;
++    if (get(NL80211_ATTR_IFINDEX, &id, sizeof(id)) || id != idx ||
++        get(NL80211_ATTR_IFTYPE, &type, sizeof(type)) ||
++        get(NL80211_ATTR_WIPHY, &radio, sizeof(radio)) ||
++        get(NL80211_ATTR_WDEV, &device, sizeof(device))) return -EPROTO;
++    if (type != NL80211_IFTYPE_P2P_GO) {
++        fprintf(stderr, "Refusing iftype=%u. Supply a real P2P_GO interface.\n", type);
++        return -EOPNOTSUPP;
++    }
++    if (!first && (device != wdev || radio != phy)) return -ENODEV;
++    phy = radio;
++    wdev = device;
++    int ssid = get(NL80211_ATTR_SSID, NULL, 0);
++    int channel = get(NL80211_ATTR_WIPHY_FREQ, &freq, sizeof(freq));
++    if ((ssid && ssid != -ENOENT) || (channel && channel != -ENOENT))
++        return -EPROTO;
++    if (idle && (!ssid || !channel)) {
++        fprintf(stderr, "The interface already has an SSID or channel. Use an idle test GO.\n");
++        return -EBUSY;
++    }
++    if (!channel && freq != (uint32_t)r5_freq) return -EXDEV;
++    return 0;
++}
++
++static int check_region(int per_radio, int verbose)
++{
++    char cc[3] = {0};
++    uint32_t radio;
++    begin(family, NL80211_CMD_GET_REG, 0);
++    if (per_radio) u32(NL80211_ATTR_WIPHY, phy);
++    int r = exchange();
++    if (r) return r;
++    if (get(NL80211_ATTR_REG_ALPHA2, cc, 2)) return -EPROTO;
++    if (per_radio && (get(NL80211_ATTR_WIPHY, &radio, sizeof(radio)) ||
++                      radio != phy)) return -ENODATA;
++    if (verbose) printf("%s region=%s\n", per_radio ? "Radio" : "Global", cc);
++    if (!strcmp(cc, "CN") || (!per_radio && !strcmp(cc, "00"))) return 0;
++    fprintf(stderr, "Unexpected %s region %s. Require radio CN and global CN or 00.\n",
++            per_radio ? "radio" : "global", cc);
++    return -EPERM;
++}
++
++static int validate(int first, int idle)
++{
++    int r = check_go(first, idle);
++    if (!r) r = check_region(0, first);
++    if (!r) r = check_region(1, first);
++    return r;
++}
++
++static int indoor_hint(void)
++{
++    begin(family, NL80211_CMD_REQ_SET_REG, 1);
++    u32(NL80211_ATTR_USER_REG_HINT_TYPE, NL80211_USER_REG_HINT_INDOOR);
++    put(NL80211_ATTR_SOCKET_OWNER, NULL, 0);
++    put(NL80211_ATTR_REG_INDOOR, NULL, 0);
++    return exchange();
++}
++
++static int preset(void)
++{
++    begin(family, NL80211_CMD_SET_WIPHY, 1);
++    u32(NL80211_ATTR_IFINDEX, idx);
++    u32(NL80211_ATTR_WIPHY_FREQ, r5_freq);
++    u32(NL80211_ATTR_CHANNEL_WIDTH, r5_width==80 ? NL80211_CHAN_WIDTH_80 : r5_width==40 ? NL80211_CHAN_WIDTH_40 : NL80211_CHAN_WIDTH_20);
++    u32(NL80211_ATTR_CENTER_FREQ1, r5_center);
++    return exchange();
++}
++
++
++static int active, bound;
++static uint32_t approved;
++int r5_init(void) {
++    const char *s=getenv("ROCK5B_INDOOR_CN");
++    if (!s || strcmp(s,"1") || !(idx=if_nametoindex("r5go"))) return -1;
++
++    const char *w=getenv("R5_WIDTH"), *f=getenv("R5_FREQ");
++    if(!w || !f) return -1;
++    r5_width=atoi(w); r5_freq=atoi(f);
++    if ((r5_width!=80 && r5_width!=40 && r5_width!=20) ||
++        (r5_freq!=5180 && r5_freq!=5200 && r5_freq!=5220 && r5_freq!=5240)) return -1;
++    r5_center=r5_width==80 ? 5210 : r5_width==40 ? (r5_freq<=5200 ? 5190 : 5230) : r5_freq;
++    fd=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_GENERIC);
++    struct timeval tv={.tv_sec=3};
++    if(fd<0 || setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv))) return -1;
++    begin(GENL_ID_CTRL,CTRL_CMD_GETFAMILY,0);
++    put(CTRL_ATTR_FAMILY_NAME,"nl80211",sizeof("nl80211"));
++    if(exchange() || get(CTRL_ATTR_FAMILY_ID,&family,sizeof(family)) ||
++       validate(1,1) || indoor_hint() || validate(0,1) || preset()) return -1;
++    approved=phy;
++    begin(family,NL80211_CMD_DEL_INTERFACE,1);
++    u32(NL80211_ATTR_IFINDEX,idx);
++    if(exchange()) return -1;
++    active=1;
++    return 0;
++}
++int r5_ok(void) {
++    return active && approved==phy && !check_region(0,0) && !check_region(1,0)
++        && (!bound || !check_go(0,0));
++}
++int r5_admit(const char *name) {
++    unsigned int id=if_nametoindex(name);
++    if (!id || (bound && id!=idx) || !r5_ok()) return 0;
++    if (bound) return 1;
++    idx=id;
++    if (validate(1,0) || phy!=approved || preset()) {
++        fprintf(stderr,"R5 kernel rejected GO %s\n",name);
++        return 0;
++    }
++    bound=1;
++    fprintf(stderr,"R5 real GO admitted %s %d/%d/%d\n",name,r5_freq,r5_width,r5_center);
++    return 1;
++}

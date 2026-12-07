@@ -1,0 +1,202 @@
+--- a/iwl-nvm-parse.c
++++ b/iwl-nvm-parse.c
+@@ -14,6 +14,15 @@
+ #include "iwl-drv.h"
+ #include "iwl-modparams.h"
+ #include "iwl-nvm-parse.h"
++
++/* HE element bit names added after 5.10. */
++#define IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_EXT_1		0x08
++#define IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_EXT_3		0x18
++#define IEEE80211_HE_MAC_CAP4_AMSDU_IN_AMPDU			0x40
++#define IEEE80211_HE_PHY_CAP6_TRIG_SU_BEAMFORMING_FB			0x04
++#define IEEE80211_HE_PHY_CAP6_TRIG_MU_BEAMFORMING_PARTIAL_BW_FB		0x08
++#define IEEE80211_HE_PHY_CAP7_POWER_BOOST_FACTOR_SUPP			0x02
++#define IEEE80211_HE_PHY_CAP10_HE_MU_M1RU_MAX_LTF			0x01
+ #include "iwl-prph.h"
+ #include "iwl-io.h"
+ #include "iwl-csr.h"
+@@ -1342,6 +1351,17 @@
+ 							     ch_flags, reg_capa,
+ 							     cfg);
+ 
++		/* Trace the firmware reply and its interpretation without
++		 * changing any regulatory or power flags. */
++		if (band == NL80211_BAND_5GHZ && center_freq >= 5180 &&
++		    center_freq <= 5240)
++			dev_info(dev, "R5AP region=%.2s ch=%u raw=0x%08x active=%u no_ir=%u no_80=%u\n",
++				 regd->alpha2, nvm_chan[ch_idx],
++				 le32_to_cpup(channels + ch_idx),
++				 !!(ch_flags & NVM_CHANNEL_ACTIVE),
++				 !!(reg_rule_flags & NL80211_RRF_NO_IR),
++				 !!(reg_rule_flags & NL80211_RRF_NO_80MHZ));
++
+ 		/* we can't continue the same rule */
+ 		if (ch_idx == 0 || prev_reg_rule_flags != reg_rule_flags ||
+ 		    center_freq - prev_center_freq > 20) {
+--- a/mvm/d3.c
++++ b/mvm/d3.c
+@@ -2441,7 +2441,7 @@
+ 
+ out_iterate:
+ 	if (!test)
+-		ieee80211_iterate_active_interfaces_mtx(mvm->hw,
++		ieee80211_iterate_active_interfaces_rtnl(mvm->hw,
+ 			IEEE80211_IFACE_ITER_NORMAL,
+ 			iwl_mvm_d3_disconnect_iter, keep ? vif : NULL);
+ 
+--- a/mvm/ftm-initiator.c
++++ b/mvm/ftm-initiator.c
+@@ -433,9 +433,7 @@
+ 	else if (peer->ftm.non_trigger_based)
+ 		FTM_PUT_FLAG(NON_TB);
+ 
+-	if ((peer->ftm.trigger_based || peer->ftm.non_trigger_based) &&
+-	    peer->ftm.lmr_feedback)
+-		FTM_PUT_FLAG(LMR_FEEDBACK);
++	/* 5.10 does not expose LMR feedback. */
+ }
+ 
+ static int
+@@ -835,8 +833,8 @@
+ 		if (err)
+ 			return err;
+ 
+-		if (peer->ftm.trigger_based || peer->ftm.non_trigger_based)
+-			target->bss_color = peer->ftm.bss_color;
++		/* The 5.10 request has no BSS color. */
++		target->bss_color = 0;
+ 
+ 		if (peer->ftm.non_trigger_based) {
+ 			target->min_time_between_msr =
+--- a/mvm/fw.c
++++ b/mvm/fw.c
+@@ -1276,7 +1276,7 @@
+ 					struct ieee80211_vif *vif)
+ {
+ 	if (vif->type == NL80211_IFTYPE_STATION)
+-		ieee80211_hw_restart_disconnect(vif);
++		ieee80211_connection_loss(vif);
+ }
+ 
+ void iwl_mvm_send_recovery_cmd(struct iwl_mvm *mvm, u32 flags)
+--- a/mvm/mac-ctxt.c
++++ b/mvm/mac-ctxt.c
+@@ -652,9 +652,7 @@
+ 		if (vif->bss_conf.twt_protected)
+ 			ctxt_sta->data_policy |=
+ 				cpu_to_le32(PROTECTED_TWT_SUPPORTED);
+-		if (vif->bss_conf.twt_broadcast)
+-			ctxt_sta->data_policy |=
+-				cpu_to_le32(BROADCAST_TWT_SUPPORTED);
++		/* 5.10 has no broadcast TWT negotiation field. */
+ 	}
+ 
+ 
+--- a/mvm/mac80211.c
++++ b/mvm/mac80211.c
+@@ -261,7 +261,7 @@
+ 	int ret;
+ 	bool changed;
+ 	const struct ieee80211_regdomain *r =
+-			wiphy_dereference(mvm->hw->wiphy, mvm->hw->wiphy->regd);
++			rtnl_dereference(mvm->hw->wiphy->regd);
+ 
+ 	if (!r)
+ 		return -ENOENT;
+@@ -283,7 +283,7 @@
+ 
+ 	/* update cfg80211 if the regdomain was changed */
+ 	if (changed)
+-		ret = regulatory_set_wiphy_regd_sync(mvm->hw->wiphy, regd);
++		ret = regulatory_set_wiphy_regd_sync_rtnl(mvm->hw->wiphy, regd);
+ 	else
+ 		ret = 0;
+ 
+@@ -3354,14 +3354,14 @@
+ 
+ static void iwl_mvm_mac_mgd_prepare_tx(struct ieee80211_hw *hw,
+ 				       struct ieee80211_vif *vif,
+-				       struct ieee80211_prep_tx_info *info)
++				       u16 requested_duration)
+ {
+ 	struct iwl_mvm *mvm = IWL_MAC80211_GET_MVM(hw);
+ 	u32 duration = IWL_MVM_TE_SESSION_PROTECTION_MAX_TIME_MS;
+ 	u32 min_duration = IWL_MVM_TE_SESSION_PROTECTION_MIN_TIME_MS;
+ 
+-	if (info->duration > duration)
+-		duration = info->duration;
++	if (requested_duration > duration)
++		duration = requested_duration;
+ 
+ 	mutex_lock(&mvm->mutex);
+ 	/* Try really hard to protect the session and hear a beacon
+--- a/mvm/nvm.c
++++ b/mvm/nvm.c
+@@ -555,7 +555,7 @@
+ 			return -EIO;
+ 	}
+ 
+-	retval = regulatory_set_wiphy_regd_sync(mvm->hw->wiphy, regd);
++	retval = regulatory_set_wiphy_regd_sync_rtnl(mvm->hw->wiphy, regd);
+ 	kfree(regd);
+ 	return retval;
+ }
+--- a/mvm/ops.c
++++ b/mvm/ops.c
+@@ -203,7 +203,7 @@
+ 			~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+ 	}
+ 
+-	ieee80211_disconnect(vif, true);
++	ieee80211_connection_loss(vif);
+ }
+ 
+ void iwl_mvm_apply_fw_smps_request(struct ieee80211_vif *vif)
+@@ -682,7 +682,6 @@
+ 	int ret;
+ 
+ 	rtnl_lock();
+-	wiphy_lock(mvm->hw->wiphy);
+ 	mutex_lock(&mvm->mutex);
+ 
+ 	ret = iwl_run_init_mvm_ucode(mvm);
+@@ -698,7 +697,6 @@
+ 		iwl_mvm_stop_device(mvm);
+ 
+ 	mutex_unlock(&mvm->mutex);
+-	wiphy_unlock(mvm->hw->wiphy);
+ 	rtnl_unlock();
+ 
+ 	if (ret < 0)
+@@ -755,12 +753,12 @@
+ 	if (!hw)
+ 		return NULL;
+ 
+-	hw->max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE;
++	hw->max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF;
+ 
+ 	if (cfg->max_tx_agg_size)
+ 		hw->max_tx_aggregation_subframes = cfg->max_tx_agg_size;
+ 	else
+-		hw->max_tx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE;
++		hw->max_tx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF;
+ 
+ 	op_mode = hw->priv;
+ 
+--- a/mvm/rxmq.c
++++ b/mvm/rxmq.c
+@@ -373,11 +373,8 @@
+ 			goto report;
+ 	}
+ 
+-	/* Report status to mac80211 */
+-	if (!(status & IWL_RX_MPDU_STATUS_MIC_OK))
+-		ieee80211_key_mic_failure(key);
+-	else if (status & IWL_RX_MPDU_STATUS_REPLAY_ERROR)
+-		ieee80211_key_replay(key);
++	/* 5.10 has no per-key counter helpers. Keep the rejection
++	 * and cfg80211 notification below for both errors. */
+ report:
+ 	wdev = ieee80211_vif_to_wdev(mvmsta->vif);
+ 	if (wdev->netdev)
