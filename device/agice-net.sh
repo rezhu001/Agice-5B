@@ -6,7 +6,14 @@ i=p2p-wlan0-0
 iw dev "$i" info | grep -q 'type P2P-GO'
 iw dev "$i" info | grep -Eq 'channel 36 \(5180 MHz\), width: 80 MHz|channel 6 \(2437 MHz\)'
 [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ]
-if ip rule | grep -q '^10500:' || ip route show table all | grep -q '192.168.77\.'; then exit 3; fi
+if ip rule | grep -q '^10500:'; then
+  echo 'Projection network cannot start because policy routing priority 10500 is in use.' >&2
+  exit 3
+fi
+if ip route show table all | grep -q '192.168.77\.'; then
+  echo 'Projection network cannot start because the 192.168.77.0/24 subnet already has a route.' >&2
+  exit 3
+fi
 ip addr add 192.168.77.1/24 dev "$i"
 cleanup(){
   if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || :; fi
